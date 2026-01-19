@@ -8,6 +8,67 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.service import Service
 from webdriver_manager.chrome import ChromeDriverManager
+from openpyxl import load_workbook
+
+def load_processed_data(file_path):
+    """
+    Loads the existing Excel file and returns a set of keys (Search_Input_ID, Result_Row_Index) 
+    or (Search_Input_ID, Registration_No) that have already been processed.
+    Using (Search_Input_ID, Result_Row_Index) for simple row skipping within a property.
+    """
+    processed = set()
+    if os.path.exists(file_path):
+        try:
+            df = pd.read_excel(file_path)
+            # Create a set of unique identifiers for processed rows
+            # Using Row_Index is safer if Reg_No isn't immediately available in the outer table
+            if 'Search_Input_ID' in df.columns and 'Result_Row_Index' in df.columns:
+                for index, row in df.iterrows():
+                    processed.add((row['Search_Input_ID'], row['Result_Row_Index']))
+            print(f"Loaded {len(processed)} previously processed records.")
+        except Exception as e:
+            print(f"Error loading existing data: {e}")
+    return processed
+
+def save_row_to_excel(row_data, file_path='igr_data_final.xlsx'):
+    """
+    Appends a single row of data to the Excel file.
+    Does NOT overwrite existing data.
+    """
+    df = pd.DataFrame([row_data])
+    
+    if not os.path.exists(file_path):
+        # Create new file
+        df.to_excel(file_path, index=False)
+    else:
+        # Append to existing
+        try:
+            # properly use mode='a' with if_sheet_exists='overlay' to append
+            # 'overlay' writes onto the sheet; we need to calculate startrow manually or use 'overlay' carefully.
+            # Actually, simply appending to the end is best done by calculating startrow
+            
+            with pd.ExcelWriter(file_path, engine='openpyxl', mode='a', if_sheet_exists='overlay') as writer:
+                # Load sheet to get max row
+                if 'Sheet1' in writer.book.sheetnames:
+                    start_row = writer.book['Sheet1'].max_row
+                    df.to_excel(writer, index=False, header=False, startrow=start_row)
+                else:
+                    # If Sheet1 doesn't exist (weird for existing file but possible if named diff)
+                    df.to_excel(writer, index=False)
+                    
+        except Exception as e:
+            print(f"Error appending to Excel: {e}")
+            try:
+                # Fallback: manual openpyxl append if pandas writer fails oddly
+                from openpyxl import load_workbook
+                wb = load_workbook(file_path)
+                ws = wb.active
+                # Convert row_data values to list in correct order corresponding to headers
+                # This is risky if headers change order. 
+                # Safer: just print error for now or try to just append values blindly
+                print(f"CRITICAL: Could not save row via pandas. Data: {row_data}")
+            except:
+                pass
 
 def main():
     # Setup Driver
@@ -17,7 +78,14 @@ def main():
     driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
     wait = WebDriverWait(driver, 20)
     
-    all_data = []
+    wait = WebDriverWait(driver, 20)
+    
+    output_file = 'igr_data_final.xlsx'
+    
+    # Load processed data to avoid duplicates/re-scraping
+    processed_set = load_processed_data(output_file)
+    
+    # all_data = [] # Removed batch list, we save real-time now
 
     try:
         # Open URL
@@ -28,24 +96,52 @@ def main():
 
         # Select District
         district_xpath = '//*[@id="districtCode"]/option[23]'
-        wait.until(EC.element_to_be_clickable((By.XPATH, district_xpath))).click()
-        print("Selected District")
+        dist_elem = wait.until(EC.element_to_be_clickable((By.XPATH, district_xpath)))
+        district_name = dist_elem.text.strip()
+        dist_elem.click()
+        print(f"Selected District: {district_name}")
         time.sleep(3)
 
         # Select Tehsil/SRO
         tehsil_xpath = '//*[@id="sroCode"]/option[2]'
-        wait.until(EC.element_to_be_clickable((By.XPATH, tehsil_xpath))).click()
-        print("Selected Tehsil")
+        tehsil_elem = wait.until(EC.element_to_be_clickable((By.XPATH, tehsil_xpath)))
+        tehsil_name = tehsil_elem.text.strip()
+        tehsil_elem.click()
+        print(f"Selected Tehsil: {tehsil_name}")
         time.sleep(3)
 
         # Select Village
         village_xpath = '//*[@id="villageCode3"]/option[2]'
-        wait.until(EC.element_to_be_clickable((By.XPATH, village_xpath))).click()
-        print("Selected Village")
+        village_elem = wait.until(EC.element_to_be_clickable((By.XPATH, village_xpath)))
+        village_name = village_elem.text.strip()
+        village_elem.click()
+        print(f"Selected Village: {village_name}")
         time.sleep(3)
+        
+        # Metadata dict to pass around
+        metadata = {
+            'District': district_name,
+            'Tehsil': tehsil_name,
+            'Village': village_name
+        }
 
-        # Test with just one item first (User requested 1 property only -> Now 2 properties)
-        for i in range(1, 3):
+        # Resume Logic
+        start_val = 1
+        progress_file = 'scraper_progress.txt'
+        if os.path.exists(progress_file):
+            try:
+                with open(progress_file, 'r') as f:
+                    start_val = int(f.read().strip())
+                print(f"Resuming from Property ID: {start_val}")
+            except Exception as e:
+                print(f"Error reading progress file, starting from 1: {e}")
+
+        # Loop indefinitely or for a large range starting from resumed value
+        # User requested: "store all the docs of its property no"
+        for i in range(start_val, 10000):
+            # Save progress immediately
+            with open(progress_file, 'w') as f:
+                f.write(str(i))
             try:
                 print(f"\n{'='*50}")
                 print(f"Processing item {i}")
@@ -103,11 +199,19 @@ def main():
                             
                             # Extract Table data 
                             print("Extracting details data...")
-                            table_data = extract_table_by_column_index(driver)
+                            # Pass processed_set to skip rows inside extraction
+                            extract_table_by_column_index(driver, i, processed_set, metadata)
                             
-                            if not table_data:
-                                print("Primary extraction failed, trying alternative...")
-                                table_data = extract_table_alternative(driver)
+                            # Note: Function now returns nothing or list, but saving happens INSIDE
+                            # We don't need 'table_data = ...' for massive concatenation anymore
+                            
+                            # if not table_data: # Alternative extraction logic would need update too if used
+                            #     print("Primary extraction failed...") 
+                            #     # table_data = extract_table_alternative(driver)
+                            
+                            # Close Details Tab and Switch back
+                            print("Primary extraction failed, trying alternative...")
+                            table_data = extract_table_alternative(driver)
                             
                             if table_data:
                                 print(f"Extracted {len(table_data)} records from details page")
@@ -143,13 +247,13 @@ def main():
                                         driver.close()
                                 driver.switch_to.window(main_window)
                                 
-                    # Incremental Save
-                    if all_data:
-                        print(f"Saving incremental data...")
-                        final_df = pd.concat(all_data, ignore_index=True)
-                        output_file = 'igr_data_final.xlsx'
-                        final_df.to_excel(output_file, index=False)
-                        print(f"Incremental save: {len(final_df)} records to {output_file}")
+                    # Incremental Save - REMOVED (Now saving per row)
+                    # if all_data:
+                    #     print(f"Saving incremental data...")
+                    #     final_df = pd.concat(all_data, ignore_index=True)
+                    #     output_file = 'igr_data_final.xlsx'
+                    #     final_df.to_excel(output_file, index=False)
+                    #     print(f"Incremental save: {len(final_df)} records to {output_file}")
                     
                 except Exception as e:
                     print(f"No results found for item {i} or error: {e}")
@@ -160,20 +264,8 @@ def main():
                 traceback.print_exc()
                 time.sleep(3)
 
-        # Final Save (Backup)
-        if all_data:
-            print(f"Finalizing data collection...")
-            final_df = pd.concat(all_data, ignore_index=True)
-            output_file = 'igr_data_final.xlsx'
-            final_df.to_excel(output_file, index=False)
-            print(f"Data saved to {output_file}")
-            print(f"Total records collected: {len(final_df)}")
-            
-            # Print sample
-            print("\nFirst 3 rows:")
-            print(final_df.head(3).to_string())
-        else:
-            print("No data collected.")
+        print("Finished processing range.")
+        # Final Save (Backup) - REMOVED (Real-time)
 
     except Exception as e:
         print(f"Global Error: {e}")
@@ -188,7 +280,7 @@ def main():
         except:
             pass
 
-def extract_table_by_column_index(driver):
+def extract_table_by_column_index(driver, search_input_id, processed_set, metadata):
     """Extract table data by dynamically finding headers and mapping columns"""
     table_data = []
     
@@ -254,10 +346,18 @@ def extract_table_by_column_index(driver):
         valid_rows_count = 0
         for row_idx, row in enumerate(rows):
             try:
-                # Limit to 10 rows (User request for faster testing)
-                if valid_rows_count >= 10:
-                    print("Reached limit of 10 rows. Stopping extraction.")
-                    break
+                # Identification for skipping
+                current_id = (search_input_id, row_idx + 1) # Using 1-based index matching what we save
+                
+                if current_id in processed_set:
+                    print(f"  Skipping Row {row_idx + 1} (Already Processed)")
+                    continue
+
+                # Limit to 10 rows (User request for faster testing) - DISABLED or ADJUST as needed
+                # User asked to "store all", so removing the limit or making it very high
+                # if valid_rows_count >= 10:
+                #     print("Reached limit of 10 rows. Stopping extraction.")
+                #     break
                     
                 # Skip header row (checking for Hindi keywords explicitly)
                 cells = row.find_elements(By.XPATH, './td | ./th')
@@ -312,15 +412,15 @@ def extract_table_by_column_index(driver):
                     # User specified xpath: //a[text()='चयन करे'] (relative to row)
                     select_link = row.find_elements(By.XPATH, ".//a[contains(text(), 'चयन')]")
                     
-                    if select_link and valid_rows_count < 10:
-                        print(f"  Downloading document for row {valid_rows_count + 1}...")
+                    if select_link: # Removed <10 limit check
+                        print(f"  Downloading document for row {row_idx + 1}...")
                         select_link[0].click()
                         
                         # Use data for filename
                         reg_no = row_data.get('Registration_No', 'Unknown')
                         reg_year = row_data.get('Registration_Year', 'Year')
                         
-                        saved_filename = download_document_tab(driver, reg_no, reg_year, valid_rows_count + 1)
+                        saved_filename = download_document_tab(driver, reg_no, reg_year, valid_rows_count + 1, search_input_id)
                         if saved_filename:
                             doc_present = 'Yes'
                             doc_name = saved_filename
@@ -336,7 +436,22 @@ def extract_table_by_column_index(driver):
                 row_data['Document_Present'] = doc_present
                 row_data['Document_Name'] = doc_name
 
-                table_data.append(row_data)
+                # Add Metadata & IDs for Identifying/Resuming
+                row_data['Search_Input_ID'] = search_input_id
+                row_data['Property_No'] = search_input_id # duplicate as requested
+                row_data['Result_Row_Index'] = row_idx + 1
+                row_data['District'] = metadata.get('District', '')
+                row_data['Tehsil'] = metadata.get('Tehsil', '')
+                row_data['Village'] = metadata.get('Village', '')
+
+                # Real-time Save
+                save_row_to_excel(row_data)
+                print(f"  Saved Row {row_idx + 1} to Excel.")
+                
+                # Add to processed set (in memory, for this run)
+                processed_set.add(current_id)
+
+                # table_data.append(row_data) # No longer accumulating huge list
                 valid_rows_count += 1
                 
             except Exception as e:
@@ -350,7 +465,7 @@ def extract_table_by_column_index(driver):
     
     return table_data
 
-def download_document_tab(driver, reg_no, reg_year, unique_id):
+def download_document_tab(driver, reg_no, reg_year, unique_id, search_input_id):
     """
     Handles Tab 3 interactions: Switch, Save, Close.
     Returns the filename.
@@ -373,8 +488,8 @@ def download_document_tab(driver, reg_no, reg_year, unique_id):
         safe_reg = str(reg_no).replace('/', '-').strip()
         filename = f"{safe_reg}_{reg_year}_{unique_id}.html"
         
-        # Save to 'document' folder
-        save_dir = os.path.join(os.getcwd(), 'document')
+        # Save to 'document/{search_input_id}' folder
+        save_dir = os.path.join(os.getcwd(), 'document', str(search_input_id))
         if not os.path.exists(save_dir):
             os.makedirs(save_dir)
             print(f"    Created directory: {save_dir}")
